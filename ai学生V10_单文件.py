@@ -1042,8 +1042,9 @@ __all__ = [
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -1058,6 +1059,7 @@ class LearningAction:
     expected_effect: str = ""
     evaluation: str = ""
     update_basis: str = ""
+    action_id: str = field(default_factory=lambda: uuid4().hex)
 
     def __post_init__(self) -> None:
         if not self.action_type.strip():
@@ -1070,7 +1072,9 @@ class LearningAction:
             raise ValueError("duration_minutes must be positive")
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        value["estimated_duration"] = value["duration_minutes"]
+        return value
 
 ''',
     'ai_student/engine/__init__.py': r'''
@@ -1134,6 +1138,7 @@ class TyploreEngine:
         state = self.get_state(student_id)
         data = dict(context or {})
         data["strategy"] = strategy
+        data.setdefault("now", self.now_factory())
         return self.decision_engine.select_next_action(state, data)
 
     def _resolve_knowledge(
@@ -1255,7 +1260,7 @@ class TyploreEngine:
             state.learning_state.current_learning_stage = "学习循环"
             if outcome == "rest":
                 state.cognitive_state.fatigue = max(
-                    0.0, state.cognitive_state.fatigue - 0.15
+                    0.0, state.cognitive_state.fatigue - 0.30
                 )
                 state.cognitive_state.attention = min(
                     1.0, state.cognitive_state.attention + 0.05
@@ -1339,7 +1344,14 @@ class TyploreEngine:
         with self.store.atomic():
             for offset in range(days):
                 state = self.get_state(student_id)
-                action = self.select_next_action(student_id, strategy=strategy)
+                action = self.decision_engine.select_next_action(
+                    state,
+                    {
+                        "strategy": strategy,
+                        "fast_simulation": True,
+                        "now": self._timestamp(base, start_day + offset),
+                    },
+                )
                 item = state.knowledge_state.get(action.knowledge_point_id)
                 mastery = item.mastery if item is not None else 0.0
                 attention = state.cognitive_state.attention
@@ -1419,6 +1431,588 @@ class TyploreEngine:
 from .uniform_acceleration import UniformAccelerationExperiment
 
 __all__ = ["UniformAccelerationExperiment"]
+
+''',
+    'ai_student/experiments/adaptive_learning.py': r'''
+"""Adaptive Learning Trajectory Experiment for V10.
+
+All learning actions execute through the same TyploreEngine and persist into
+the same SQLite ledger.  Synthetic students differ only in initial knowledge
+distribution; routes are never assigned by student_id.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import random
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ai_student.domain import LearningAction, UnifiedStudentState
+from ai_student.engine import TyploreEngine
+from ai_student.storage.database import TyploreStore
+
+
+SUBJECT = "物理"
+CHAPTER = "必修一·匀变速直线运动"
+GOAL_TEXT = "六个知识点达到掌握阈值并通过综合测验"
+START_TIME = datetime(2026, 9, 1, 8, 0, 0, tzinfo=timezone.utc)
+
+COURSE: List[Dict[str, Any]] = [
+    {"knowledge_id": "K1", "name": "位移、速度和加速度的基本概念", "difficulty": 0.35, "prerequisites": [], "content": "位移是位置变化，速度描述位置变化快慢，加速度描述速度变化快慢。", "example": "比较两辆车的位移与速度。", "practice": ["概念辨析1", "概念辨析2"]},
+    {"knowledge_id": "K2", "name": "加速度的物理意义", "difficulty": 0.40, "prerequisites": ["K1"], "content": "加速度是速度变化量与时间的比值，方向与速度变化量一致。", "example": "分析减速运动中加速度方向。", "practice": ["方向判断1", "方向判断2"]},
+    {"knowledge_id": "K3", "name": "速度与时间的关系", "difficulty": 0.50, "prerequisites": ["K2"], "content": "匀变速直线运动中 v = v0 + at。", "example": "由初速度和加速度求末速度。", "practice": ["关系应用1", "关系应用2"]},
+    {"knowledge_id": "K4", "name": "匀变速直线运动基本公式", "difficulty": 0.65, "prerequisites": ["K3"], "content": "位移公式 x = v0t + 1/2 at^2，速度位移关系 v^2-v0^2=2ax。", "example": "已知 v0、a、t 求位移。", "practice": ["公式应用1", "公式应用2"]},
+    {"knowledge_id": "K5", "name": "v-t 图像分析", "difficulty": 0.65, "prerequisites": ["K2", "K3"], "content": "v-t 图像斜率表示加速度，图线与时间轴围成的面积表示位移。", "example": "由图像求加速度和位移。", "practice": ["图像分析1", "图像分析2"]},
+    {"knowledge_id": "K6", "name": "综合问题解决与知识迁移", "difficulty": 0.80, "prerequisites": ["K4", "K5"], "content": "综合运用运动学公式、图像和分段过程解决追及相遇问题。", "example": "两车追及过程分段分析。", "practice": ["综合应用1", "综合应用2"]},
+]
+
+INITIAL_PROFILES: Dict[str, Dict[str, float]] = {
+    "A": {"K1": 0.45, "K2": 0.20, "K3": 0.60, "K4": 0.60, "K5": 0.65, "K6": 0.50},
+    "B": {"K1": 0.70, "K2": 0.65, "K3": 0.60, "K4": 0.25, "K5": 0.50, "K6": 0.30},
+    "C": {"K1": 0.70, "K2": 0.65, "K3": 0.60, "K4": 0.55, "K5": 0.20, "K6": 0.30},
+}
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    repeats: int = 30
+    seed: int = 20261217
+    mastery_threshold: float = 0.80
+    prerequisite_threshold: float = 0.55
+    max_steps: int = 240
+    time_budget_minutes: int = 3600
+    delayed_days: int = 7
+    comprehensive_threshold: float = 0.60
+    transfer_threshold: float = 0.60
+    action_gain_multiplier: Dict[str, float] = None
+
+    def __post_init__(self):
+        if self.action_gain_multiplier is None:
+            object.__setattr__(
+                self,
+                "action_gain_multiplier",
+                {
+                    "learn_concept": 1.0,
+                    "read_material": 0.85,
+                    "worked_example": 0.95,
+                    "practice": 1.10,
+                    "graph_analysis": 1.05,
+                    "formula_application": 1.05,
+                    "review": 0.90,
+                    "assessment": 1.00,
+                    "rest": 0.0,
+                },
+            )
+
+
+class SimulatedFeedbackModel:
+    """Centralized, documented synthetic feedback assumptions."""
+
+    def __init__(self, config: ExperimentConfig) -> None:
+        self.config = config
+
+    def prerequisite_factor(
+        self, state: UnifiedStudentState, point: Dict[str, Any]
+    ) -> float:
+        prerequisites = point.get("prerequisites") or []
+        if not prerequisites:
+            return 1.0
+        values = [
+            state.knowledge_state[p].mastery
+            if p in state.knowledge_state else 0.0
+            for p in prerequisites
+        ]
+        return sum(1.0 for value in values if value >= self.config.prerequisite_threshold) / len(values)
+
+    def simulate_outcome(
+        self,
+        state: UnifiedStudentState,
+        action: LearningAction,
+        point: Dict[str, Any],
+        rng: random.Random,
+    ) -> tuple[str, Dict[str, Any]]:
+        if action.action_type == "rest":
+            return "rest", {"simulated": True, "model": "v10.1-feedback/1"}
+        item = state.knowledge_state.get(action.knowledge_point_id)
+        mastery = item.mastery if item is not None else 0.0
+        prereq = self.prerequisite_factor(state, point)
+        cognitive = state.cognitive_state
+        action_bonus = {
+            "worked_example": 0.06,
+            "read_material": 0.03,
+            "learn_concept": 0.04,
+            "practice": 0.02,
+            "review": 0.03,
+        }.get(action.action_type, 0.0)
+        probability = (
+            0.30
+            + mastery * 0.55
+            + prereq * 0.10
+            + cognitive.attention * 0.10
+            + cognitive.motivation * 0.05
+            - cognitive.fatigue * 0.08
+            - cognitive.confusion * 0.06
+            - action.difficulty * 0.08
+            + action_bonus
+        )
+        probability = max(0.05, min(0.95, probability))
+        draw = rng.random()
+        if draw < probability:
+            outcome = "correct"
+        elif draw < probability + 0.22:
+            outcome = "partial"
+        else:
+            outcome = "incorrect"
+        evidence = {
+            "simulated": True,
+            "model": "v10.1-feedback/1",
+            "predicted_success_probability": round(probability, 4),
+            "mastery_before": round(mastery, 4),
+            "prerequisite_factor": round(prereq, 4),
+            "action_multiplier": self.config.action_gain_multiplier.get(action.action_type, 1.0),
+            "difficulty": action.difficulty,
+            "cognitive_snapshot": {
+                "attention": cognitive.attention,
+                "fatigue": cognitive.fatigue,
+                "motivation": cognitive.motivation,
+                "confusion": cognitive.confusion,
+            },
+            "error_type": "" if outcome == "correct" else "simulated_" + action.action_type + "_error",
+        }
+        return outcome, evidence
+
+    def comprehensive_score(self, state: UnifiedStudentState, rng: random.Random) -> float:
+        values = [item.mastery for item in state.knowledge_state.values()]
+        average = sum(values) / max(1, len(values))
+        application = sum(item.application for item in state.knowledge_state.values()) / max(1, len(values))
+        score = average * 0.65 + application * 0.20 + state.memory_strength * 0.10
+        return round(max(0.0, min(1.0, score + rng.uniform(-0.04, 0.04))), 4)
+
+    def delayed_retention(self, state: UnifiedStudentState, rng: random.Random) -> float:
+        average = sum(item.mastery for item in state.knowledge_state.values()) / max(1, len(state.knowledge_state))
+        retained = average * math.exp(-self.config.delayed_days / 60.0) * state.memory_strength
+        return round(max(0.0, min(1.0, retained + rng.uniform(-0.03, 0.03))), 4)
+
+    def transfer_score(self, state: UnifiedStudentState, rng: random.Random) -> float:
+        item = state.knowledge_state.get("K6")
+        if item is None:
+            base = 0.0
+        else:
+            base = item.mastery * 0.35 + item.application * 0.25 + item.transfer * 0.30
+        return round(max(0.0, min(1.0, base + rng.uniform(-0.04, 0.04))), 4)
+
+
+class AdaptiveLearningExperiment:
+    def __init__(
+        self,
+        store: TyploreStore,
+        output_dir: Path,
+        config: Optional[ExperimentConfig] = None,
+    ) -> None:
+        self.store = store
+        self.output_dir = Path(output_dir)
+        self.config = config or ExperimentConfig()
+        self.feedback = SimulatedFeedbackModel(self.config)
+        self.points = {item["knowledge_id"]: item for item in COURSE}
+        self._ensure_course()
+
+    def _ensure_course(self) -> None:
+        for point in COURSE:
+            self.store.upsert_knowledge_point(
+                knowledge_id=point["knowledge_id"],
+                subject=SUBJECT,
+                chapter=CHAPTER,
+                name=point["name"],
+                description=point["content"],
+                difficulty=point["difficulty"],
+                prerequisites=point["prerequisites"],
+                metadata={
+                    "content": point["content"],
+                    "worked_example": point["example"],
+                    "practice_questions": point["practice"],
+                    "goal": GOAL_TEXT,
+                },
+                data_origin="simulated",
+            )
+
+    def _prepare_student(self, student_id: str, profile: str) -> None:
+        self.store.create_student(
+            student_id,
+            f"学生{profile}·{student_id}",
+            metadata={
+                "age": 15.0,
+                "current_goal": GOAL_TEXT,
+                "cognitive_state": {
+                    "attention": 0.80,
+                    "fatigue": 0.20,
+                    "motivation": 0.70,
+                    "confusion": 0.30,
+                    "source": "simulated",
+                    "algorithm_version": "experiment-default/1",
+                },
+                "memory_state": {
+                    "recent_learning_events": [],
+                    "important_experiences": [],
+                    "known_blockers": [],
+                    "learning_strategy_history": [],
+                },
+                "memory_strength": 0.90,
+                "data_origin": "simulated",
+            },
+        )
+        for knowledge_id, mastery in INITIAL_PROFILES[profile].items():
+            self.store.seed_knowledge_state(
+                student_id=student_id,
+                knowledge_id=knowledge_id,
+                mastery=mastery,
+                confidence=0.5,
+                last_practiced_at="2026-09-01T08:00:00Z",
+                data_origin="simulated",
+                timestamp="2026-09-01T08:00:00Z",
+            )
+
+    def _run_student(
+        self,
+        condition: str,
+        profile: str,
+        repeat_index: int,
+        seed: int,
+    ) -> Dict[str, Any]:
+        student_id = f"exp-{condition}-{profile}-{repeat_index}-{seed}"
+        self._prepare_student(student_id, profile)
+        engine = TyploreEngine(self.store, seed=seed)
+        engine.state_engine.ensure_state(student_id, "2026-09-01T08:00:00Z")
+        rng = random.Random(seed * 100 + repeat_index * 10 + ord(profile))
+        strategy = "fixed" if condition == "fixed" else "rule"
+        fixed_sequence = [point["knowledge_id"] for point in COURSE]
+        routes: List[Dict[str, Any]] = []
+        prerequisite_violations = 0
+        total_minutes = 0
+        final_exam = 0.0
+        for step in range(1, self.config.max_steps + 1):
+            remaining_budget = self.config.time_budget_minutes - total_minutes
+            if remaining_budget <= 0:
+                break
+            state = engine.get_state(student_id)
+            timestamp = (
+                START_TIME + timedelta(minutes=total_minutes)
+            ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            action = engine.select_next_action(
+                student_id,
+                strategy=strategy,
+                context={
+                    "subject": SUBJECT,
+                    "goal_mastery": self.config.mastery_threshold,
+                    "prerequisite_threshold": self.config.prerequisite_threshold,
+                    "time_budget_minutes": remaining_budget,
+                    "now": timestamp,
+                    "fixed_sequence": fixed_sequence,
+                },
+            )
+            point = self.points.get(action.knowledge_point_id)
+            if point:
+                violations = [
+                    prerequisite
+                    for prerequisite in point["prerequisites"]
+                    if state.knowledge_state.get(prerequisite, None) is None
+                    or state.knowledge_state[prerequisite].mastery < self.config.prerequisite_threshold
+                ]
+                prerequisite_violations += len(violations)
+            masteries_before = {
+                knowledge_id: state.knowledge_state[knowledge_id].mastery
+                for knowledge_id in sorted(state.knowledge_state)
+            }
+            outcome, evidence = self.feedback.simulate_outcome(
+                state, action, point or {"prerequisites": []}, rng
+            )
+            executed = engine.execute_action(
+                student_id,
+                action,
+                outcome=outcome,
+                timestamp=timestamp,
+                data_origin="simulated",
+                evidence=evidence,
+            )
+            after = engine.get_state(student_id)
+            masteries_after = {
+                knowledge_id: after.knowledge_state[knowledge_id].mastery
+                for knowledge_id in sorted(after.knowledge_state)
+            }
+            routes.append({
+                "step": step,
+                "condition": condition,
+                "profile": profile,
+                "student_id": student_id,
+                "action": action.to_dict(),
+                "outcome": outcome,
+                "event_id": executed["event_id"],
+                "assessment_id": executed["assessment_id"],
+                "transition_id": executed["transition_id"],
+                "masteries_before": masteries_before,
+                "masteries_after": masteries_after,
+            })
+            total_minutes += action.duration_minutes
+            threshold_reached = all(
+                after.knowledge_state[k].mastery >= self.config.mastery_threshold
+                for k in self.points
+                if k in after.knowledge_state
+            ) and all(k in after.knowledge_state for k in self.points)
+            if not threshold_reached:
+                continue
+            final_exam = self.feedback.comprehensive_score(after, rng)
+            if final_exam >= self.config.comprehensive_threshold:
+                break
+        final_state = engine.get_state(student_id)
+        delayed = self.feedback.delayed_retention(final_state, rng)
+        transfer = self.feedback.transfer_score(final_state, rng)
+        initial = INITIAL_PROFILES[profile]
+        final_mastery = {
+            key: final_state.knowledge_state[key].mastery
+            for key in sorted(self.points)
+        }
+        goal_completion = (
+            all(value >= self.config.mastery_threshold for value in final_mastery.values())
+            and final_exam >= self.config.comprehensive_threshold
+        )
+        return {
+            "student_id": student_id,
+            "condition": condition,
+            "profile": profile,
+            "repeat": repeat_index,
+            "seed": seed,
+            "initial": initial,
+            "routes": routes,
+            "final_mastery": final_mastery,
+            "mastery_before": sum(initial.values()) / len(initial),
+            "mastery_after": sum(final_mastery.values()) / len(final_mastery),
+            "mastery_gain": sum(final_mastery.values()) / len(final_mastery) - sum(initial.values()) / len(initial),
+            "learning_time": total_minutes,
+            "delayed_retention": delayed,
+            "transfer_score": transfer,
+            "comprehensive_exam": final_exam,
+            "goal_completion": goal_completion,
+            "prerequisite_violations": prerequisite_violations,
+            "action_distribution": dict(Counter(item["action"]["action_type"] for item in routes)),
+            "route_signature": tuple(
+                item["action"]["knowledge_point_id"] for item in routes
+            ),
+        }
+
+    def run(self) -> Dict[str, Any]:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        results = []
+        for condition in ("adaptive", "fixed"):
+            for repeat_index in range(self.config.repeats):
+                seed = self.config.seed + repeat_index
+                group = [
+                    self._run_student(condition, profile, repeat_index, seed)
+                    for profile in ("A", "B", "C")
+                ]
+                signatures = {item["route_signature"] for item in group}
+                diversity = len(signatures) / float(len(group))
+                for item in group:
+                    item["route_diversity"] = diversity
+                    results.append(item)
+        summary = self._summary(results)
+        artifacts = self._export(results)
+        report = self._write_report(results, summary, artifacts)
+        return {
+            "config": asdict(self.config),
+            "results": results,
+            "summary": summary,
+            "artifacts": {**artifacts, "report": str(report)},
+        }
+
+    @staticmethod
+    def _summary(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+        summary = {}
+        for condition in ("adaptive", "fixed"):
+            items = [item for item in results if item["condition"] == condition]
+            summary[condition] = {
+                "students": len(items),
+                "goal_completion_rate": sum(item["goal_completion"] for item in items) / max(1, len(items)),
+                "route_diversity_mean": sum(item["route_diversity"] for item in items) / max(1, len(items)),
+                "prerequisite_violations_mean": sum(item["prerequisite_violations"] for item in items) / max(1, len(items)),
+                "mastery_before_mean": sum(item["mastery_before"] for item in items) / max(1, len(items)),
+                "mastery_after_mean": sum(item["mastery_after"] for item in items) / max(1, len(items)),
+                "mastery_gain_mean": sum(item["mastery_gain"] for item in items) / max(1, len(items)),
+                "learning_time_mean": sum(item["learning_time"] for item in items) / max(1, len(items)),
+                "delayed_retention_mean": sum(item["delayed_retention"] for item in items) / max(1, len(items)),
+                "transfer_score_mean": sum(item["transfer_score"] for item in items) / max(1, len(items)),
+                "failure_count": sum(not item["goal_completion"] for item in items),
+            }
+        return summary
+
+    def _export(self, results: List[Dict[str, Any]]) -> Dict[str, str]:
+        students_path = self.output_dir / "students.csv"
+        routes_path = self.output_dir / "learning_routes.csv"
+        mastery_path = self.output_dir / "knowledge_mastery.csv"
+        metrics_path = self.output_dir / "experiment_metrics.csv"
+        events_path = self.output_dir / "learning_events.csv"
+        with students_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_id", "condition", "profile", "repeat", "seed", "mastery_before", "mastery_after", "goal_completion"])
+            for item in results:
+                writer.writerow([item["student_id"], item["condition"], item["profile"], item["repeat"], item["seed"], round(item["mastery_before"], 4), round(item["mastery_after"], 4), item["goal_completion"]])
+        with routes_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_id", "condition", "profile", "step", "action_id", "action_type", "knowledge_point_id", "strategy", "duration_minutes", "outcome", "reason", "event_id", "transition_id"])
+            for item in results:
+                for route in item["routes"]:
+                    action = route["action"]
+                    writer.writerow([item["student_id"], item["condition"], item["profile"], route["step"], action["action_id"], action["action_type"], action["knowledge_point_id"], action["strategy"], action["duration_minutes"], route["outcome"], action["reason"], route["event_id"], route["transition_id"]])
+        with mastery_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_id", "condition", "knowledge_id", "mastery_before", "mastery_after"])
+            for item in results:
+                for knowledge_id in sorted(item["final_mastery"]):
+                    writer.writerow([item["student_id"], item["condition"], knowledge_id, item["initial"][knowledge_id], round(item["final_mastery"][knowledge_id], 4)])
+        with metrics_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_id", "condition", "profile", "seed", "route_diversity", "prerequisite_violations", "mastery_before", "mastery_after", "mastery_gain", "learning_time", "delayed_retention", "transfer_score", "comprehensive_exam", "goal_completion", "action_distribution"])
+            for item in results:
+                writer.writerow([item["student_id"], item["condition"], item["profile"], item["seed"], round(item["route_diversity"], 4), item["prerequisite_violations"], round(item["mastery_before"], 4), round(item["mastery_after"], 4), round(item["mastery_gain"], 4), item["learning_time"], item["delayed_retention"], item["transfer_score"], item["comprehensive_exam"], item["goal_completion"], json.dumps(item["action_distribution"], ensure_ascii=False)])
+        with events_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["student_id", "event_id", "timestamp", "day_index", "event_type", "knowledge_id", "action", "data_origin", "outcome"])
+            for item in results:
+                for event in self.store.query_events(item["student_id"]):
+                    writer.writerow([event.student_id, event.event_id, event.timestamp, event.day_index, event.event_type, event.knowledge_id, event.action, event.data_origin, event.observation.get("outcome")])
+        return {
+            "students": str(students_path),
+            "learning_events": str(events_path),
+            "learning_routes": str(routes_path),
+            "knowledge_mastery": str(mastery_path),
+            "experiment_metrics": str(metrics_path),
+        }
+
+    def _write_report(self, results, summary, artifacts) -> Path:
+        path = self.output_dir / "adaptive_learning_experiment_report.md"
+        representative = {}
+        for condition in ("adaptive", "fixed"):
+            group = [
+                item for item in results
+                if item["condition"] == condition and item["repeat"] == 0
+            ]
+            representative[condition] = group
+        lines = [
+            "# 自适应学习轨迹实验报告",
+            "",
+            "本报告由 Typlore V10 `AdaptiveLearningExperiment` 自动生成。所有学生均为 synthetic/simulated 数据。",
+            "",
+            "## 实验条件",
+            "",
+            f"- 重复次数：{self.config.repeats}",
+            f"- 基础随机种子：{self.config.seed}",
+            f"- 掌握阈值：{self.config.mastery_threshold}",
+            f"- 前置知识阈值：{self.config.prerequisite_threshold}",
+            f"- 最大步数：{self.config.max_steps}",
+            f"- 延迟复测天数：{self.config.delayed_days}",
+            "- 自适应：RuleStrategy 每轮读取最新 TyploreEngine 状态决定目标。",
+            "- 固定：FixedStrategy 按 K1→K6 固定顺序，并执行统一前置回补规则。",
+            "",
+            "## 学生初始状态",
+            "",
+            "| 学生 | K1 | K2 | K3 | K4 | K5 | K6 | 总掌握 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for profile, values in INITIAL_PROFILES.items():
+            lines.append(
+                "| " + profile + " | " + " | ".join(f"{values[k]:.2f}" for k in sorted(values)) + f" | {sum(values.values()):.2f} |"
+            )
+        lines.extend(["", "## 实际学习路线（第 1 次重复）", ""])
+        for condition in ("adaptive", "fixed"):
+            for item in representative[condition]:
+                route = " → ".join(
+                    f"{r['action']['knowledge_point_id']}({r['action']['action_type']},{r['outcome']})"
+                    for r in item["routes"]
+                )
+                lines.append(f"- {condition} · 学生{item['profile']}：{route}")
+                lines.append(
+                    f"  掌握 {item['mastery_before']:.3f} → {item['mastery_after']:.3f}，"
+                    f"用时 {item['learning_time']} 分钟，延迟保持 {item['delayed_retention']:.3f}，"
+                    f"迁移 {item['transfer_score']:.3f}，完成目标={item['goal_completion']}"
+                )
+        lines.extend(["", "## 汇总指标", "", "| 条件 | 目标完成率 | 路线多样性 | 前置违反均值 | 掌握提升 | 学习时间 | 延迟保持 | 迁移得分 | 失败数 |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        for condition, value in summary.items():
+            lines.append(
+                f"| {condition} | {value['goal_completion_rate']:.3f} | {value['route_diversity_mean']:.3f} | "
+                f"{value['prerequisite_violations_mean']:.3f} | {value['mastery_gain_mean']:.3f} | "
+                f"{value['learning_time_mean']:.1f} | {value['delayed_retention_mean']:.3f} | "
+                f"{value['transfer_score_mean']:.3f} | {value['failure_count']} |"
+            )
+        lines.extend([
+            "",
+            "## 失败案例",
+            "",
+        ])
+        failures = [item for item in results if not item["goal_completion"]]
+        if failures:
+            for item in failures[:10]:
+                lines.append(f"- {item['condition']} / {item['profile']} / seed={item['seed']} 未达到共同目标。")
+        else:
+            lines.append("- 本次运行没有未完成目标的学生。")
+        lines.extend([
+            "",
+            "## 模型局限性",
+            "",
+            "- 这是模拟反馈实验，不能直接证明真实学生学习效果。",
+            "- 正确概率、遗忘和迁移权重是可复现的规则假设，尚未用真实学生样本校准。",
+            "- 路线差异仅由初始知识分布、统一规则、历史错误与前置关系产生，没有按 student_id 指定路线。",
+            "- 延迟保持和迁移由独立探针计算，不将探针本身写成学习反馈。",
+            "",
+            "## 导出文件",
+            "",
+        ])
+        for name, filename in artifacts.items():
+            lines.append(f"- {name}: `{Path(filename).name}`")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+
+def run_experiment(
+    output_dir: Path,
+    repeats: int = 30,
+    seed: int = 20261217,
+    mastery_threshold: float = 0.80,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    store = TyploreStore(db_path or Path(output_dir) / "adaptive_experiment.db")
+    try:
+        config = ExperimentConfig(
+            repeats=repeats,
+            seed=seed,
+            mastery_threshold=mastery_threshold,
+        )
+        return AdaptiveLearningExperiment(store, output_dir, config).run()
+    finally:
+        store.close()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Typlore V10 自适应学习轨迹实验")
+    parser.add_argument("--out", default="adaptive_experiment_output")
+    parser.add_argument("--repeats", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=20261217)
+    parser.add_argument("--mastery-threshold", type=float, default=0.80)
+    args = parser.parse_args(argv)
+    result = run_experiment(
+        Path(args.out), args.repeats, args.seed, args.mastery_threshold
+    )
+    print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
+    print(result["artifacts"]["report"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 ''',
     'ai_student/experiments/uniform_acceleration.py': r'''
@@ -3615,7 +4209,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from ai_student.domain import LearningAction, UnifiedStudentState
-from ai_student.intelligence.strategies import LegacyMCTSStrategy, RuleStrategy
+from ai_student.intelligence.strategies import FixedStrategy, LegacyMCTSStrategy, RuleStrategy
 from ai_student.storage.database import TyploreStore
 
 
@@ -3626,6 +4220,7 @@ class DecisionEngine:
         self._strategies = {
             "rule": RuleStrategy(store),
             "legacy_mcts": LegacyMCTSStrategy(),
+            "fixed": FixedStrategy(store),
         }
 
     def select_next_action(
@@ -3971,8 +4566,93 @@ class MentorService:
     'ai_student/intelligence/strategies/__init__.py': r'''
 from .rule_strategy import RuleStrategy
 from .mcts_strategy import LegacyMCTSStrategy
+from .fixed_strategy import FixedStrategy
 
-__all__ = ["LegacyMCTSStrategy", "RuleStrategy"]
+__all__ = ["FixedStrategy", "LegacyMCTSStrategy", "RuleStrategy"]
+
+''',
+    'ai_student/intelligence/strategies/fixed_strategy.py': r'''
+"""Fixed curriculum-order control strategy with a shared prerequisite guard."""
+
+from __future__ import annotations
+
+from ai_student.domain import LearningAction, UnifiedStudentState
+from ai_student.storage.database import TyploreStore
+
+
+class FixedStrategy:
+    name = "fixed"
+
+    def __init__(self, store: TyploreStore) -> None:
+        self.store = store
+
+    def select(self, state: UnifiedStudentState, context=None) -> LearningAction:
+        context = context or {}
+        sequence = list(context.get("fixed_sequence") or [])
+        points = {item["knowledge_id"]: item for item in self.store.list_knowledge_points()}
+        if not sequence:
+            sequence = sorted(points)
+        if not sequence:
+            return LearningAction(
+                action_type="learn_concept",
+                knowledge_point_id="",
+                target="基础学习",
+                difficulty=0.5,
+                duration_minutes=20,
+                reason="没有课程知识点",
+                strategy=self.name,
+            )
+        threshold = float(context.get("prerequisite_threshold", 0.55))
+
+        def mastery(point_id: str) -> float:
+            item = state.knowledge_state.get(point_id)
+            return float(item.mastery) if item is not None else 0.0
+
+        target_id = sequence[0]
+        guard_reason = "按统一固定课程顺序"
+        for point_id in sequence:
+            point = points.get(point_id, {"name": point_id, "prerequisites": []})
+            unmet = [
+                prerequisite
+                for prerequisite in (point.get("prerequisites") or [])
+                if mastery(prerequisite) < threshold
+            ]
+            if unmet:
+                target_id = unmet[0]
+                guard_reason = (
+                    f"固定顺序到达 {point_id}，但前置 {target_id} 未达到 "
+                    f"{threshold * 100:.0f}%，按统一前置规则回补"
+                )
+                break
+            target_id = point_id
+            break
+        point = points.get(target_id, {"name": target_id, "difficulty": 0.5})
+        name = str(point.get("name") or target_id)
+        if any(word in name for word in ("概念", "意义")):
+            action_type = "learn_concept"
+        elif "图像" in name:
+            action_type = "graph_analysis"
+        elif any(word in name for word in ("公式", "关系")):
+            action_type = "formula_application"
+        elif any(word in name for word in ("综合", "迁移")):
+            action_type = "assessment"
+        else:
+            action_type = "practice"
+        return LearningAction(
+            action_type=action_type,
+            knowledge_point_id=target_id,
+            target=name,
+            difficulty=max(0.1, min(0.95, float(point.get("difficulty", 0.5)))),
+            duration_minutes=20,
+            reason=(
+                f"{guard_reason}；目标 {target_id} 当前掌握度 "
+                f"{mastery(target_id) * 100:.0f}%"
+            ),
+            strategy=self.name,
+            expected_effect="按固定课程顺序覆盖相同知识点",
+            evaluation="统一模拟练习反馈",
+            update_basis="固定策略结果与统一状态更新",
+        )
 
 ''',
     'ai_student/intelligence/strategies/mcts_strategy.py': r'''
@@ -4067,8 +4747,11 @@ class LegacyMCTSStrategy:
 
 from __future__ import annotations
 
+from collections import Counter
+
 from ai_student.domain import LearningAction, UnifiedStudentState
 from ai_student.storage.database import TyploreStore
+from ai_student.trajectory.events import utc_now
 
 
 class RuleStrategy:
@@ -4092,11 +4775,23 @@ class RuleStrategy:
                 evaluation="记录休息后的认知状态",
                 update_basis="疲劳、注意力、休息事件",
             )
-        candidates = sorted(
-            state.knowledge_state.values(),
-            key=lambda item: (item.mastery, -item.application, item.concept_id),
-        )
-        if not candidates:
+        if context.get("fast_simulation") and state.knowledge_state:
+            target = min(
+                state.knowledge_state.values(),
+                key=lambda item: (item.mastery, item.concept_id),
+            )
+            return LearningAction(
+                action_type="practice" if target.mastery < 0.55 else "review",
+                knowledge_point_id=target.concept_id,
+                target=target.name or target.concept_id,
+                difficulty=max(0.1, min(0.95, 1.0 - target.mastery)),
+                duration_minutes=20,
+                reason="快速模拟：当前最薄弱知识点",
+                strategy=self.name,
+            )
+        subject = str(context.get("subject") or "")
+        points = self.store.list_knowledge_points(subject or None)
+        if not points:
             return LearningAction(
                 action_type="learn",
                 knowledge_point_id="",
@@ -4109,18 +4804,133 @@ class RuleStrategy:
                 evaluation="概念学习后的独立练习",
                 update_basis="学习事件、评估、知识状态",
             )
-        target = candidates[0]
-        knowledge_id = target.concept_id
-        item = target
-        difficulty = 0.5 if item is None else max(0.0, min(1.0, 1.0 - item.mastery))
-        action_type = "practice" if item.mastery < 0.55 else "review"
+        goal = float(context.get("goal_mastery", 0.80))
+        prerequisite_threshold = float(context.get("prerequisite_threshold", 0.55))
+        time_budget = float(context.get("time_budget_minutes", 60))
+        now = str(context.get("now") or utc_now())
+        assessments = self.store.query_assessments(state.student_id)
+        errors = Counter(
+            item.knowledge_id
+            for item in assessments
+            if item.knowledge_id and item.outcome in ("incorrect", "partial")
+        )
+        due_ids = {
+            item.knowledge_id
+            for item in self.store.get_knowledge_states(state.student_id)
+            if item.next_review_at and item.is_due(now)
+        }
+
+        def mastery(point_id: str) -> float:
+            item = state.knowledge_state.get(point_id)
+            return float(item.mastery) if item is not None else 0.0
+
+        point_map = {item["knowledge_id"]: item for item in points}
+
+        def first_unmet_leaf(point_id: str, trail=()) -> str:
+            if point_id in trail:
+                return point_id
+            point = point_map.get(point_id, {"prerequisites": []})
+            unmet = [
+                prerequisite
+                for prerequisite in point.get("prerequisites", [])
+                if mastery(prerequisite) < prerequisite_threshold
+            ]
+            if unmet:
+                return first_unmet_leaf(unmet[0], trail + (point_id,))
+            return point_id
+
+        selected = None
+        selected_score = -1.0
+        for point in points:
+            point_id = point["knowledge_id"]
+            prerequisites = list(point.get("prerequisites") or [])
+            unmet = [
+                prerequisite
+                for prerequisite in prerequisites
+                if mastery(prerequisite) < prerequisite_threshold
+            ]
+            if unmet:
+                target_id = first_unmet_leaf(unmet[0])
+                target_point = point_map.get(
+                    target_id,
+                    {"knowledge_id": target_id, "name": target_id, "difficulty": 0.5},
+                )
+                reason_prefix = (
+                    "知识点 %s 的前置 %s 未达到 %.0f%%"
+                    % (point["name"], target_id, prerequisite_threshold * 100)
+                )
+            else:
+                target_id = point_id
+                target_point = point
+                reason_prefix = "前置知识已满足"
+            current_mastery = mastery(target_id)
+            if current_mastery >= goal and target_id not in due_ids:
+                continue
+            deficit = max(0.0, goal - current_mastery)
+            error_weight = errors[target_id] * 0.08
+            due_bonus = 0.65 if target_id in due_ids else 0.0
+            score = deficit + error_weight + due_bonus
+            if score <= selected_score:
+                continue
+            name = str(target_point.get("name") or target_id)
+            if target_id in due_ids:
+                action_type = "review"
+            elif errors[target_id] and current_mastery < 0.60:
+                action_type = "practice"
+            elif any(word in name for word in ("概念", "意义")):
+                action_type = "learn_concept"
+            elif "图像" in name:
+                action_type = "graph_analysis"
+            elif any(word in name for word in ("公式", "关系")):
+                action_type = "formula_application"
+            elif any(word in name for word in ("综合", "迁移")):
+                action_type = "assessment"
+            else:
+                action_type = "practice"
+            if time_budget < 10:
+                duration = max(1, int(time_budget))
+            else:
+                duration = {
+                    "learn_concept": 25,
+                    "graph_analysis": 25,
+                    "formula_application": 25,
+                    "assessment": 30,
+                    "review": 15,
+                    "practice": 20,
+                }.get(action_type, 20)
+                duration = min(duration, max(1, int(time_budget)))
+            reason = (
+                f"{reason_prefix}；当前掌握度 {current_mastery * 100:.0f}%，"
+                f"目标 {goal * 100:.0f}%，历史错误/部分掌握 {errors[target_id]} 次，"
+                f"复习需求 {'有' if target_id in due_ids else '无'}，"
+                f"疲劳 {state.cognitive_state.fatigue * 100:.0f}%，"
+                f"注意力 {state.cognitive_state.attention * 100:.0f}%，"
+                f"时间预算 {time_budget:.0f} 分钟"
+            )
+            selected = (target_id, name, target_point, action_type, duration, reason, current_mastery)
+            selected_score = score
+
+        if selected is None:
+            return LearningAction(
+                action_type="rest",
+                knowledge_point_id="",
+                target="巩固与休息",
+                difficulty=0.0,
+                duration_minutes=max(1, min(10, int(time_budget) or 10)),
+                reason="所有知识点已达到目标且暂无到期复习",
+                strategy=self.name,
+                expected_effect="维持记忆与认知状态",
+                evaluation="记录休息",
+                update_basis="疲劳、保持率",
+            )
+        target_id, name, target_point, action_type, duration, reason, current_mastery = selected
         return LearningAction(
             action_type=action_type,
-            knowledge_point_id=knowledge_id,
-            target=target.name or knowledge_id,
-            difficulty=round(difficulty, 3),
-            duration_minutes=15 if action_type == "review" else 20,
-            reason="当前最薄弱知识点，掌握度 %.0f%%" % (target.mastery * 100),
+            knowledge_point_id=target_id,
+            target=name,
+            difficulty=max(0.1, min(0.95, float(target_point.get("difficulty", 1.0 - current_mastery)))),
+            duration_minutes=duration,
+            reason=reason,
             strategy=self.name,
             expected_effect="提升薄弱知识掌握和迁移",
             evaluation="同知识点变式练习",
@@ -4731,7 +5541,7 @@ class StateEngine:
         duration = event.duration_seconds or 0.0
         if fatigue_value is None:
             cognitive.fatigue = max(
-                0.0, min(1.0, cognitive.fatigue + min(0.12, duration / 6000.0))
+                0.0, min(1.0, cognitive.fatigue + min(0.06, duration / 18000.0))
             )
         if confusion_value is None:
             cognitive.confusion = max(
@@ -7668,6 +8478,7 @@ __all__ = []
 
 from __future__ import annotations
 
+import json
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -7676,6 +8487,7 @@ from typing import List
 
 import ai_student_legacy as legacy
 from ai_student.engine import TyploreEngine
+from ai_student.experiments.adaptive_learning import run_experiment
 from ai_student.importers.content_input import ContentIngestor
 from ai_student.importers.multimodal import MultimodalDatasetImporter
 from ai_student.services.planner import LearningPlanner
@@ -7817,6 +8629,107 @@ class V10App(V9App):
             "教材、九字、视频等旧模块源码与兼容导入能力仍保留在项目中。",
             parent=self.root,
         )
+
+    def _build_experiment_center(self, page: tk.Frame) -> None:
+        tk.Label(page, text="实验中心", bg="#F5F7FB", fg="#17202A",
+                 font=("Microsoft YaHei UI", 20, "bold")).pack(anchor="w")
+        tk.Label(
+            page,
+            text="自适应学习轨迹实验：同教材、同目标、不同初始知识状态。",
+            bg="#F5F7FB", fg="#667085", font=("Microsoft YaHei UI", 10),
+        ).pack(anchor="w", pady=(4, 12))
+        controls = tk.Frame(page, bg="#F5F7FB")
+        controls.pack(fill="x")
+        self.experiment_repeats = tk.StringVar(value="30")
+        self.experiment_seed = tk.StringVar(value="20261217")
+        self.experiment_threshold = tk.StringVar(value="0.80")
+        for label, variable, width in (
+            ("重复次数", self.experiment_repeats, 6),
+            ("随机种子", self.experiment_seed, 12),
+            ("掌握阈值", self.experiment_threshold, 6),
+        ):
+            tk.Label(controls, text=label, bg="#F5F7FB", fg="#667085",
+                     font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 4))
+            tk.Entry(controls, textvariable=variable, width=width,
+                     relief="flat").pack(side="left", padx=(0, 12))
+        tk.Button(
+            controls, text="运行实验", command=self._run_adaptive_experiment_ui,
+            bg="#2F6BFF", fg="white", relief="flat", padx=16, pady=8,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        self.experiment_status = tk.Label(
+            page, text="", bg="#F5F7FB", fg="#667085",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.experiment_status.pack(anchor="w", pady=(10, 6))
+        self.experiment_text = tk.Text(
+            page, bg="white", fg="#17202A", relief="flat",
+            font=("Microsoft YaHei UI", 9), wrap="word",
+            highlightbackground="#E5E9F2", highlightthickness=1,
+        )
+        self.experiment_text.pack(fill="both", expand=True)
+        self.experiment_text.configure(state="disabled")
+
+    def _run_adaptive_experiment_ui(self) -> None:
+        if self._student_busy:
+            return
+        folder = filedialog.askdirectory(title="选择实验结果目录")
+        if not folder:
+            return
+        try:
+            repeats = int(self.experiment_repeats.get())
+            seed = int(self.experiment_seed.get())
+            threshold = float(self.experiment_threshold.get())
+        except ValueError:
+            self.experiment_status.configure(text="实验参数必须是数字。", fg="#C65B5B")
+            return
+        self._student_busy = True
+        self.experiment_status.configure(
+            text="实验运行中：逐轮调用 TyploreEngine 并写入 SQLite……", fg="#667085"
+        )
+
+        def work() -> None:
+            try:
+                result = run_experiment(
+                    Path(folder),
+                    repeats=repeats,
+                    seed=seed,
+                    mastery_threshold=threshold,
+                )
+                lines = [
+                    "自适应学习轨迹实验完成",
+                    "",
+                    "汇总：",
+                    json.dumps(result["summary"], ensure_ascii=False, indent=2),
+                    "",
+                    "第 1 次重复的实际路线：",
+                ]
+                for item in result["results"]:
+                    if item["repeat"] != 0:
+                        continue
+                    route = " → ".join(
+                        f"{r['action']['knowledge_point_id']}({r['action']['action_type']})"
+                        for r in item["routes"]
+                    )
+                    lines.append(
+                        f"{item['condition']} / 学生{item['profile']}：{route}"
+                    )
+                lines.extend([
+                    "",
+                    "报告：" + result["artifacts"]["report"],
+                    "数据目录：" + str(folder),
+                ])
+                message = "\n".join(lines)
+            except Exception as exc:
+                message = "实验失败：" + str(exc)
+            self.root.after(0, lambda: self._finish_experiment_ui(message))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_experiment_ui(self, message: str) -> None:
+        self._student_busy = False
+        self._set_text(self.experiment_text, message)
+        self.experiment_status.configure(text="实验结束。", fg="#2E9E6B")
 
 ''',
     'ai_student/ui/v6_app.py': r'''
@@ -9001,6 +9914,7 @@ class V9App:
             ("knowledge", "知识库", "▤"),
             ("archive", "成长档案", "◷"),
             ("report", "学习报告", "▥"),
+            ("experiment", "实验中心", "◎"),
             ("settings", "系统设置", "⚙"),
         ]
         self.nav_buttons: Dict[str, tk.Button] = {}
@@ -9033,6 +9947,7 @@ class V9App:
         self._build_knowledge(self.page_frames["knowledge"])
         self._build_archive(self.page_frames["archive"])
         self._build_report(self.page_frames["report"])
+        self._build_experiment_center(self.page_frames["experiment"])
         self._build_settings(self.page_frames["settings"])
 
     def show_page(self, key: str) -> None:
@@ -18853,7 +19768,7 @@ from ai_student.v10_selftest import run_v10_selftest
 
 
 APP_NAME = "AI学生 V10"
-APP_VERSION = "10.1.0"
+APP_VERSION = "10.2.0"
 
 
 def main(argv=None) -> int:

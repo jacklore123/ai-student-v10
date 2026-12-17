@@ -49,3 +49,6 @@ ai学生_数据仓库/分析/
 数据/v6/*.db-wal
 数据/v6/*.db-shm
 数据/v6/reports/
+数据/experiment_*/
+数据/自适应学习轨迹实验_*/
+数据/adaptive_experiment_output/

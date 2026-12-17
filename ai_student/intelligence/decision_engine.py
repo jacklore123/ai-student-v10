@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from ai_student.domain import LearningAction, UnifiedStudentState
-from ai_student.intelligence.strategies import LegacyMCTSStrategy, RuleStrategy
+from ai_student.intelligence.strategies import FixedStrategy, LegacyMCTSStrategy, RuleStrategy
 from ai_student.storage.database import TyploreStore
 
 
@@ -16,6 +16,7 @@ class DecisionEngine:
         self._strategies = {
             "rule": RuleStrategy(store),
             "legacy_mcts": LegacyMCTSStrategy(),
+            "fixed": FixedStrategy(store),
         }
 
     def select_next_action(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import List
 
 import ai_student_legacy as legacy
 from ai_student.engine import TyploreEngine
+from ai_student.experiments.adaptive_learning import run_experiment
 from ai_student.importers.content_input import ContentIngestor
 from ai_student.importers.multimodal import MultimodalDatasetImporter
 from ai_student.services.planner import LearningPlanner
@@ -151,3 +153,104 @@ class V10App(V9App):
             "教材、九字、视频等旧模块源码与兼容导入能力仍保留在项目中。",
             parent=self.root,
         )
+
+    def _build_experiment_center(self, page: tk.Frame) -> None:
+        tk.Label(page, text="实验中心", bg="#F5F7FB", fg="#17202A",
+                 font=("Microsoft YaHei UI", 20, "bold")).pack(anchor="w")
+        tk.Label(
+            page,
+            text="自适应学习轨迹实验：同教材、同目标、不同初始知识状态。",
+            bg="#F5F7FB", fg="#667085", font=("Microsoft YaHei UI", 10),
+        ).pack(anchor="w", pady=(4, 12))
+        controls = tk.Frame(page, bg="#F5F7FB")
+        controls.pack(fill="x")
+        self.experiment_repeats = tk.StringVar(value="30")
+        self.experiment_seed = tk.StringVar(value="20261217")
+        self.experiment_threshold = tk.StringVar(value="0.80")
+        for label, variable, width in (
+            ("重复次数", self.experiment_repeats, 6),
+            ("随机种子", self.experiment_seed, 12),
+            ("掌握阈值", self.experiment_threshold, 6),
+        ):
+            tk.Label(controls, text=label, bg="#F5F7FB", fg="#667085",
+                     font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 4))
+            tk.Entry(controls, textvariable=variable, width=width,
+                     relief="flat").pack(side="left", padx=(0, 12))
+        tk.Button(
+            controls, text="运行实验", command=self._run_adaptive_experiment_ui,
+            bg="#2F6BFF", fg="white", relief="flat", padx=16, pady=8,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        self.experiment_status = tk.Label(
+            page, text="", bg="#F5F7FB", fg="#667085",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.experiment_status.pack(anchor="w", pady=(10, 6))
+        self.experiment_text = tk.Text(
+            page, bg="white", fg="#17202A", relief="flat",
+            font=("Microsoft YaHei UI", 9), wrap="word",
+            highlightbackground="#E5E9F2", highlightthickness=1,
+        )
+        self.experiment_text.pack(fill="both", expand=True)
+        self.experiment_text.configure(state="disabled")
+
+    def _run_adaptive_experiment_ui(self) -> None:
+        if self._student_busy:
+            return
+        folder = filedialog.askdirectory(title="选择实验结果目录")
+        if not folder:
+            return
+        try:
+            repeats = int(self.experiment_repeats.get())
+            seed = int(self.experiment_seed.get())
+            threshold = float(self.experiment_threshold.get())
+        except ValueError:
+            self.experiment_status.configure(text="实验参数必须是数字。", fg="#C65B5B")
+            return
+        self._student_busy = True
+        self.experiment_status.configure(
+            text="实验运行中：逐轮调用 TyploreEngine 并写入 SQLite……", fg="#667085"
+        )
+
+        def work() -> None:
+            try:
+                result = run_experiment(
+                    Path(folder),
+                    repeats=repeats,
+                    seed=seed,
+                    mastery_threshold=threshold,
+                )
+                lines = [
+                    "自适应学习轨迹实验完成",
+                    "",
+                    "汇总：",
+                    json.dumps(result["summary"], ensure_ascii=False, indent=2),
+                    "",
+                    "第 1 次重复的实际路线：",
+                ]
+                for item in result["results"]:
+                    if item["repeat"] != 0:
+                        continue
+                    route = " → ".join(
+                        f"{r['action']['knowledge_point_id']}({r['action']['action_type']})"
+                        for r in item["routes"]
+                    )
+                    lines.append(
+                        f"{item['condition']} / 学生{item['profile']}：{route}"
+                    )
+                lines.extend([
+                    "",
+                    "报告：" + result["artifacts"]["report"],
+                    "数据目录：" + str(folder),
+                ])
+                message = "\n".join(lines)
+            except Exception as exc:
+                message = "实验失败：" + str(exc)
+            self.root.after(0, lambda: self._finish_experiment_ui(message))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_experiment_ui(self, message: str) -> None:
+        self._student_busy = False
+        self._set_text(self.experiment_text, message)
+        self.experiment_status.configure(text="实验结束。", fg="#2E9E6B")

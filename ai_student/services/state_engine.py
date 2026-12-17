@@ -240,7 +240,7 @@ class StateEngine:
         duration = event.duration_seconds or 0.0
         if fatigue_value is None:
             cognitive.fatigue = max(
-                0.0, min(1.0, cognitive.fatigue + min(0.12, duration / 6000.0))
+                0.0, min(1.0, cognitive.fatigue + min(0.06, duration / 18000.0))
             )
         if confusion_value is None:
             cognitive.confusion = max(

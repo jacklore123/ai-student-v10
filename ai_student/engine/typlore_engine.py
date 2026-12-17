@@ -50,6 +50,7 @@ class TyploreEngine:
         state = self.get_state(student_id)
         data = dict(context or {})
         data["strategy"] = strategy
+        data.setdefault("now", self.now_factory())
         return self.decision_engine.select_next_action(state, data)
 
     def _resolve_knowledge(
@@ -171,7 +172,7 @@ class TyploreEngine:
             state.learning_state.current_learning_stage = "学习循环"
             if outcome == "rest":
                 state.cognitive_state.fatigue = max(
-                    0.0, state.cognitive_state.fatigue - 0.15
+                    0.0, state.cognitive_state.fatigue - 0.30
                 )
                 state.cognitive_state.attention = min(
                     1.0, state.cognitive_state.attention + 0.05
@@ -255,7 +256,14 @@ class TyploreEngine:
         with self.store.atomic():
             for offset in range(days):
                 state = self.get_state(student_id)
-                action = self.select_next_action(student_id, strategy=strategy)
+                action = self.decision_engine.select_next_action(
+                    state,
+                    {
+                        "strategy": strategy,
+                        "fast_simulation": True,
+                        "now": self._timestamp(base, start_day + offset),
+                    },
+                )
                 item = state.knowledge_state.get(action.knowledge_point_id)
                 mastery = item.mastery if item is not None else 0.0
                 attention = state.cognitive_state.attention

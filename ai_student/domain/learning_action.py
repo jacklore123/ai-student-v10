@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class LearningAction:
     expected_effect: str = ""
     evaluation: str = ""
     update_basis: str = ""
+    action_id: str = field(default_factory=lambda: uuid4().hex)
 
     def __post_init__(self) -> None:
         if not self.action_type.strip():
@@ -30,4 +32,6 @@ class LearningAction:
             raise ValueError("duration_minutes must be positive")
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        value["estimated_duration"] = value["duration_minutes"]
+        return value

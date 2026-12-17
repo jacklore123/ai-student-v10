@@ -151,6 +151,7 @@ class V9App:
             ("knowledge", "知识库", "▤"),
             ("archive", "成长档案", "◷"),
             ("report", "学习报告", "▥"),
+            ("experiment", "实验中心", "◎"),
             ("settings", "系统设置", "⚙"),
         ]
         self.nav_buttons: Dict[str, tk.Button] = {}
@@ -183,6 +184,7 @@ class V9App:
         self._build_knowledge(self.page_frames["knowledge"])
         self._build_archive(self.page_frames["archive"])
         self._build_report(self.page_frames["report"])
+        self._build_experiment_center(self.page_frames["experiment"])
         self._build_settings(self.page_frames["settings"])
 
     def show_page(self, key: str) -> None:

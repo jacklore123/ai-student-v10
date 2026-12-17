@@ -88,6 +88,9 @@ class V101QualityTests(unittest.TestCase):
         routes = {}
         for sid, values in zip(("A", "B", "C"), ((0.1, 0.65, 0.65), (0.65, 0.1, 0.65), (0.65, 0.65, 0.1))):
             self.store.create_student(sid, "学生" + sid, metadata={"age": 15.0})
+            self.store.seed_knowledge_state(
+                sid, "k1", mastery=0.90, data_origin="simulated", timestamp=NOW
+            )
             for (point_id, _name, *_), mastery in zip(points, values):
                 self.store.seed_knowledge_state(
                     sid, point_id, mastery=mastery, data_origin="simulated", timestamp=NOW
