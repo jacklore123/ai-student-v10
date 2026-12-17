@@ -99,6 +99,10 @@ class TyploreEngine:
             "application": 0.1 + 0.8 * (score if score is not None else 0.0),
             "transfer": 0.0 if score is None else 0.1 + 0.6 * score,
         }
+        if outcome == "incorrect":
+            assessment_evidence["error_type"] = (
+                (evidence or {}).get("error_type", "unspecified_error")
+            )
         if evidence:
             assessment_evidence.update(evidence)
         event = LearningEvent(

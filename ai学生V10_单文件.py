@@ -1183,6 +1183,10 @@ class TyploreEngine:
             "application": 0.1 + 0.8 * (score if score is not None else 0.0),
             "transfer": 0.0 if score is None else 0.1 + 0.6 * score,
         }
+        if outcome == "incorrect":
+            assessment_evidence["error_type"] = (
+                (evidence or {}).get("error_type", "unspecified_error")
+            )
         if evidence:
             assessment_evidence.update(evidence)
         event = LearningEvent(
@@ -3993,20 +3997,47 @@ class LegacyMCTSStrategy:
 
     def select(self, state: UnifiedStudentState, context=None) -> LearningAction:
         context = context or {}
+        items = list(state.knowledge_state.values())
+
+        def average(field: str) -> float:
+            return (
+                sum(float(getattr(item, field)) for item in items) / len(items)
+                if items
+                else 0.0
+            )
+
         translated = legacy.StudentState()
         translated.attention = state.cognitive_state.attention
         translated.fatigue = state.cognitive_state.fatigue
         translated.retention = state.memory_strength
+        translated.thinking_speed = 0.8 + 0.4 * state.memory_strength
+        translated.dims = {
+            "PER": state.cognitive_state.attention,
+            "RUL": average("understanding"),
+            "MOD": average("application"),
+            "REA": average("mastery"),
+            "INT": average("transfer"),
+        }
         planner = legacy.MCTSPlanner(
             iterations=int(context.get("iterations", 32)),
             depth=int(context.get("depth", 3)),
         )
         day = max(0, int(state.current_day))
+        stage = (
+            state.learning_state.current_learning_stage
+            or legacy.stage_of_day(day)[0]
+        )
+        weakest_mastery = (
+            min(item.mastery for item in items) if items else 0.0
+        )
+        difficulty = float(
+            context.get("difficulty", max(0.15, min(0.95, 1.0 - weakest_mastery)))
+        )
         legacy_action, _stats, _elapsed = planner.decide(
             translated,
             day,
-            float(context.get("difficulty", 0.5)),
-            "感知积累期",
+            difficulty,
+            stage,
         )
         candidates = sorted(
             state.knowledge_state.values(),
@@ -4017,9 +4048,13 @@ class LegacyMCTSStrategy:
             action_type=self.ACTION_TYPES.get(legacy_action, "learn"),
             knowledge_point_id=target.concept_id if target else "",
             target=target.name if target else (state.learning_state.current_topic or "下一知识点"),
-            difficulty=float(context.get("difficulty", 0.5)),
+            difficulty=difficulty,
             duration_minutes=20,
-            reason="旧版 MCTS 在克隆状态上推演后选择：" + legacy_action,
+            reason=(
+                "旧版 MCTS 在统一状态映射后的克隆状态上推演后选择："
+                + legacy_action
+                + "；输入包含注意力、疲劳、记忆强度、知识掌握/理解/应用/迁移聚合与学习阶段"
+            ),
             strategy=self.name,
             expected_effect="保留旧 MCTS 规划能力，同时使用统一状态作为输入",
             evaluation="通过统一事件闭环记录结果",
@@ -7636,7 +7671,7 @@ from __future__ import annotations
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from typing import List
 
 import ai_student_legacy as legacy
@@ -7662,8 +7697,6 @@ class V10App(V9App):
         self.multimodal = MultimodalDatasetImporter(self.store)
         self.student_id = "student-local"
         self._classic_window = None
-        self.classic_engine = legacy.AIStudentEngine()
-        self._classic_bridge = None
         self._student_busy = False
         self._build()
         self.root.title("AI学生 V10")
@@ -7772,6 +7805,18 @@ class V10App(V9App):
             self._set_text(self.plan_text, "\n".join(lines))
         except Exception as exc:
             self._set_text(self.plan_text, "V10 计划读取失败：" + str(exc))
+
+    def open_classic(self) -> None:
+        """Old runtime is intentionally not started from V10 learning UI."""
+
+        messagebox.showinfo(
+            "V10 统一引擎",
+            "V10 的学习、记忆、决策和轨迹均由 TyploreEngine 统一处理。\n\n"
+            "旧 AIStudentEngine 不再作为第二套学生运行时启动；"
+            "其中 MCTS 仍作为可选策略适配器保留。\n\n"
+            "教材、九字、视频等旧模块源码与兼容导入能力仍保留在项目中。",
+            parent=self.root,
+        )
 
 ''',
     'ai_student/ui/v6_app.py': r'''
@@ -18808,7 +18853,7 @@ from ai_student.v10_selftest import run_v10_selftest
 
 
 APP_NAME = "AI学生 V10"
-APP_VERSION = "10.0.0"
+APP_VERSION = "10.1.0"
 
 
 def main(argv=None) -> int:

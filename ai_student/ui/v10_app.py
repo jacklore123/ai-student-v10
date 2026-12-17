@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from typing import List
 
 import ai_student_legacy as legacy
@@ -31,8 +31,6 @@ class V10App(V9App):
         self.multimodal = MultimodalDatasetImporter(self.store)
         self.student_id = "student-local"
         self._classic_window = None
-        self.classic_engine = legacy.AIStudentEngine()
-        self._classic_bridge = None
         self._student_busy = False
         self._build()
         self.root.title("AI学生 V10")
@@ -141,3 +139,15 @@ class V10App(V9App):
             self._set_text(self.plan_text, "\n".join(lines))
         except Exception as exc:
             self._set_text(self.plan_text, "V10 计划读取失败：" + str(exc))
+
+    def open_classic(self) -> None:
+        """Old runtime is intentionally not started from V10 learning UI."""
+
+        messagebox.showinfo(
+            "V10 统一引擎",
+            "V10 的学习、记忆、决策和轨迹均由 TyploreEngine 统一处理。\n\n"
+            "旧 AIStudentEngine 不再作为第二套学生运行时启动；"
+            "其中 MCTS 仍作为可选策略适配器保留。\n\n"
+            "教材、九字、视频等旧模块源码与兼容导入能力仍保留在项目中。",
+            parent=self.root,
+        )

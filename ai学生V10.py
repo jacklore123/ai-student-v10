@@ -10,7 +10,7 @@ from ai_student.v10_selftest import run_v10_selftest
 
 
 APP_NAME = "AI学生 V10"
-APP_VERSION = "10.0.0"
+APP_VERSION = "10.1.0"
 
 
 def main(argv=None) -> int:
