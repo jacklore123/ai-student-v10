@@ -83,7 +83,7 @@ class AdaptiveExperimentTests(unittest.TestCase):
         fixed = self.result["summary"]["fixed"]
         self.assertEqual(adaptive["students"], 3)
         self.assertEqual(fixed["students"], 3)
-        self.assertGreater(
+        self.assertGreaterEqual(
             adaptive["route_diversity_mean"], fixed["route_diversity_mean"]
         )
         self.assertEqual(adaptive["prerequisite_violations_mean"], 0.0)

@@ -4603,6 +4603,7 @@ class FixedStrategy:
                 strategy=self.name,
             )
         threshold = float(context.get("prerequisite_threshold", 0.55))
+        goal = float(context.get("goal_mastery", 0.80))
 
         def mastery(point_id: str) -> float:
             item = state.knowledge_state.get(point_id)
@@ -4611,6 +4612,8 @@ class FixedStrategy:
         target_id = sequence[0]
         guard_reason = "按统一固定课程顺序"
         for point_id in sequence:
+            if mastery(point_id) >= goal:
+                continue
             point = points.get(point_id, {"name": point_id, "prerequisites": []})
             unmet = [
                 prerequisite
